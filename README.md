@@ -1,4 +1,5 @@
 # SRT to WHEP
+
 This application ingests one MPEG-TS over SRT stream and outputs to WebRTC recvonly clients using WHEP as signaling protocol. Example of use cases:
 
 - Browser based confidence monitor of an incoming stream
@@ -7,13 +8,41 @@ This application ingests one MPEG-TS over SRT stream and outputs to WebRTC recvo
 Supports SRT streams in caller and listener mode.
 Runs on MacOS and Ubuntu.
 
+---
+<div align="center">
+
+## Quick Demo: Open Source Cloud
+
+Run this service in the cloud with a single click.
+
+[![Badge OSC](https://img.shields.io/badge/Try%20it%20out!-1E3A8A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KPGNpcmNsZSBjeD0iMTIiIGN5PSIxMiIgcj0iMTIiIGZpbGw9InVybCgjcGFpbnQwX2xpbmVhcl8yODIxXzMxNjcyKSIvPgo8Y2lyY2xlIGN4PSIxMiIgY3k9IjEyIiByPSI3IiBzdHJva2U9ImJsYWNrIiBzdHJva2Utd2lkdGg9IjIiLz4KPGRlZnM+CjxsaW5lYXJHcmFkaWVudCBpZD0icGFpbnQwX2xpbmVhcl8yODIxXzMxNjcyIiB4MT0iMTIiIHkxPSIwIiB4Mj0iMTIiIHkyPSIyNCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgo8c3RvcCBzdG9wLWNvbG9yPSIjQzE4M0ZGIi8+CjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzREQzlGRiIvPgo8L2xpbmVhckdyYWRpZW50Pgo8L2RlZnM+Cjwvc3ZnPgo=)](https://app.osaas.io/browse/eyevinn-srt-whep?utm_source=github&utm_medium=readme&utm_campaign=srt-whep)
+
+</div>
+
+---
+
 ![screenshot](docs/screenshot.png)
+
+## Architecture
+
+Internally the flow is: SRT ingest → a signaling coordinator (a single actor
+that owns all connection state) → one hot-plugged GStreamer branch per viewer
+→ WebRTC/WHEP out. Each viewer's branch reaches the signaling plane through an
+in-process loopback WHIP bridge, so the pipeline never imports signaling code.
+
+![Animated architecture diagram: SRT source feeds the GStreamer pipeline; the
+coordinator actor owns connection state and drives branch add/remove; HTTP
+routes talk to it via SignalHandle; the connection lifecycle advances
+AwaitingOffer → AwaitingAnswer → Established, with the sweep reaping timeouts
+and the watchdog escalating to a supervisor restart](docs/srt-whep-coordinator-actor.gif)
+
+New to the code? [`docs/connection-lifecycle.md`](./docs/connection-lifecycle.md) walks one viewer through the handshake. For the module map and domain glossary see [`CONTEXT.md`](./CONTEXT.md); the *why* behind the coordinator-actor design is in [`docs/architecture-evolution-shared-lock-to-actor.md`](./docs/architecture-evolution-shared-lock-to-actor.md), and the decisions in [`docs/adr/`](./docs/adr/).
 
 ## Design Principles
 When conceiving this project, we made deliberate design choices to shape its functionality and behavior in alignment with our vision:
 
-- No Video Transcoding:
-We have intentionally refrained from implementing video transcoding within this component. This decision stems from the desire to maintain the integrity of the original video stream. This approach caters to use cases like confidence monitoring or preview. If you wish to transcode video anyway, here is an [example](https://github.com/Eyevinn/srt-whep/issues/36#issuecomment-1667880628) to do that.
+- No Video Transcoding by Default:
+We have intentionally refrained from transcoding video in the default configuration. This decision stems from the desire to maintain the integrity of the original video stream. This approach caters to use cases like confidence monitoring or preview. If you wish to transcode video anyway, run with the `-D`/`--decode-video` option: the incoming H264 stream is then decoded and re-encoded by the WebRTC sink for each viewer.
 - Server-Side Initiation Mode:
 Our project does not currently support the client-side initiation mode of [WebRTC-HTTP Egress Protocol (WHEP)](./docs/whep.md). Instead, we have adopted a server-side initiation approach. In this mode, the server provides the SDP offer, as it possesses knowledge of the available streams.
 - Focus on SDP Offer/Answer Exchange:
@@ -79,7 +108,7 @@ Note that the container needs to run in host-mode (supported only on Linux).
 
 Requirements:
 - XCode command line tools installed
-- GStreamer [binaries](https://gstreamer.freedesktop.org/data/pkg/osx/) from GStreamer's website installed
+- GStreamer [binaries](https://gstreamer.freedesktop.org/data/pkg/osx/) from GStreamer's website installed — a recent version that **bundles the `rswebrtc` plugin** (it provides `whipclientsink`; verify with `gst-inspect-1.0 whipclientsink`). srt-whep uses whichever `rswebrtc` the installation provides rather than compiling its own copy in (see [`docs/adr/0003`](./docs/adr/0003-webrtc-plugin-from-installation.md)).
 - Rust and cargo installed
 
 Make sure you have the following env variables defined:
@@ -91,6 +120,18 @@ export GST_PLUGIN_PATH=/Library/Frameworks/GStreamer.framework/Versions/Current/
 export DYLD_FALLBACK_LIBRARY_PATH=$GST_PLUGIN_PATH
 ```
 
+> Keep `GST_PLUGIN_PATH` pointed at the GStreamer installation only. Do **not**
+> prepend a separately-built `gst-plugins-rs`: if it ships a higher-versioned
+> `rswebrtc` it wins the plugin registry and replaces the installation's
+> matched one, which can break the WebRTC media path (see
+> [`docs/adr/0003`](./docs/adr/0003-webrtc-plugin-from-installation.md)).
+
+To run a local SRT **test source** on macOS (for example the ffmpeg/GStreamer commands in [`docs/useful_commands.md`](./docs/useful_commands.md)), also export `GIO_EXTRA_MODULES` so GStreamer's gio TLS modules resolve:
+
+```
+export GIO_EXTRA_MODULES=/Library/Frameworks/GStreamer.framework/Libraries/gio/modules/
+```
+
 Build with Cargo
 
 ```
@@ -100,6 +141,19 @@ cargo build --release
 ```
 
 The binary is then available at `./target/release/srt-whep`. See below for how to run it.
+
+### macOS Workaround: H264 Video Not Rendering in Browser
+
+Due to a caps negotiation bug in `webrtcsink` 0.15.0 on macOS, H264 passthrough fails with a `not-negotiated` error on `GstAppSrc:video_0` after a few seconds. The workaround is the `-D` / `--decode-video` flag, which inserts an `avdec_h264` decode step before `whipclientsink`. This causes webrtcsink to receive raw video and re-encode internally (typically as VP8), bypassing the passthrough bug.
+
+```
+export GST_PLUGIN_FEATURE_RANK="vtenc_h264:NONE,vtenc_h264_hw:NONE"
+./target/release/srt-whep -i 127.0.0.1:1234 -p 8000 -D
+```
+
+The `GST_PLUGIN_FEATURE_RANK` env var disables Apple's hardware H264 encoders (`vtenc_h264`, `vtenc_h264_hw`), which also fail with not-negotiated errors when webrtcsink attempts to use them for re-encoding.
+
+> Note: The `-D` flag introduces a decode+re-encode step and is not intended for production use. It is a local development workaround until the upstream webrtcsink bug is resolved.
 
 ### Debian (bullseye / bookworm)
 
@@ -133,6 +187,16 @@ apt-get -y install build-essential \
   gstreamer1.0-nice
 ```
 
+> **WebRTC output needs the `rswebrtc` plugin, which the packages above do
+> not include.** srt-whep loads `whipclientsink` from the installed
+> `rswebrtc`/`gst-plugins-rs` plugin rather than compiling its own copy (see
+> [`docs/adr/0003`](./docs/adr/0003-webrtc-plugin-from-installation.md)), and
+> no Debian/Ubuntu apt package ships it. Without it the app ingests SRT but
+> every WHEP viewer fails. Build [`gst-plugins-rs`](https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs)
+> and put `libgstrswebrtc.so` on `GST_PLUGIN_PATH`, or just use the Docker
+> image, whose base already bundles it (see [`docs/adr/0004`](./docs/adr/0004-docker-runtime-base-with-rswebrtc.md)).
+> Verify with `gst-inspect-1.0 whipclientsink`.
+
 Build with Cargo
 
 ```
@@ -150,6 +214,12 @@ Build container (uses multi-stage builds):
 ```
 docker build -t srt-whep:dev .
 ```
+
+The runtime image is based on [`livekit/gstreamer`](https://hub.docker.com/r/livekit/gstreamer)'s
+`-prod-rs` tag because it bundles the `rswebrtc` plugin that provides
+`whipclientsink` (the WebRTC output element). No Debian/Ubuntu apt package ships
+that plugin, so a stock `gstreamer1.0-plugins-*` install alone is not enough —
+see [`docs/adr/0004`](./docs/adr/0004-docker-runtime-base-with-rswebrtc.md).
 
 Container must be running in host-mode (only works on Linux hosts, and is not supported on Docker Desktop for Mac, Docker Desktop for Windows)
 
@@ -186,6 +256,23 @@ cargo run --release -- -i 127.0.0.1:1234 -o 127.0.0.1:8888 -p 8000 -s listener |
 
 This also expects the SRT address `127.0.0.1:8888` to be running in caller mode.
 
+## Testing
+
+To verify **end-to-end that a real browser actually decodes the media** — not just that the WHEP connection is established — run the automated browser check (macOS):
+
+```
+tests/browser/run.sh                 # headless Chrome, default profile
+tests/browser/run.sh --headed        # watch the Chrome window
+```
+
+It brings up an SRT test source and srt-whep, serves a diagnostic WHEP player, drives the real system Google Chrome through the full WHEP handshake, and exits `0`/`1` based on whether video frames actually decode — so it catches the "connected but zero media" failure that a plain connection check misses. It prints a per-stage report and writes JSON to `target/codec-test/`. See [`tests/browser/README.md`](./tests/browser/README.md) for prerequisites and options (profiles, `--headed`, `--skip-bringup`). For the H.264 profile × browser compatibility matrix (including Safari), see [`docs/supported_codecs.md`](./docs/supported_codecs.md).
+
+The Rust unit and integration tests run with:
+
+```
+cargo test
+```
+
 ## Tips for Successful Streaming
 
 When working with SRT streams, there are several important considerations that can affect the success of your streaming experience:
@@ -208,6 +295,12 @@ When working with SRT streams, there are several important considerations that c
 5. **SRT Stream Latency:**
 - SRT streams can be configured to have different latencies. For example, if you're using GStreamer to generate SRT streams, you can set the latency parameter of `srtsink` or `srtsrc` to fit your need. For example, `latency=200` sets the latency to 200ms, which is appropriate for most use cases.
 - Our tool adds a minimun latency to the stream by default. If you want to measure the end-to-end latency, you can try to generate a stream using OBS with a clock overlay (which adds a very low latency). Then you can compare the clock in the stream with the built-in clock from our WHEP player. The end-to-end latency should be around 300~500 ms.
+
+6. **Keyframe Interval (GOP) for Late-Joining Viewers:**
+- A WebRTC viewer's branch is hot-plugged into the running pipeline, so it starts receiving mid-stream. A decoder needs an IDR keyframe (with its SPS/PPS) before it can render video, and srt-whep does not transcode, so it cannot force the source to emit one — it can only forward the next keyframe the source sends.
+- Configure the source with a short keyframe interval so viewers get video quickly. In `x264enc` set `key-int-max=30` (≈1s at 30fps); in FFmpeg use `-g 30`. With a long/infinite GOP, audio (Opus) plays immediately while video stays black until the next keyframe arrives.
+
+See also: [test-stream commands](./docs/useful_commands.md), the [OBS → Twitch streaming guide](./docs/LiveStreaming.md), and [known issues and solutions](./docs/known_limitations.md).
 
 ## Discussion and Issues
 All relevant discussions are tracked in [issues](https://github.com/Eyevinn/srt-whep/issues/). Please feel free to open a new issue if you have any questions.
